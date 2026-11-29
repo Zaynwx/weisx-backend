@@ -24,9 +24,36 @@ if (app.set) app.set("trust proxy", 1);
 app.use(cors());
 app.use(express.json());
 
+// ----- Fotos e vídeos do chat (Cloudinary) -----
+const CHAT_MAX_IMAGE = 10 * 1024 * 1024;
+const CHAT_MAX_VIDEO = 25 * 1024 * 1024;
+const CLOUD_NAME = process.env.CLOUDINARY_CLOUD_NAME || "";
+const CLOUD_KEY = process.env.CLOUDINARY_API_KEY || "";
+const CLOUD_SECRET = process.env.CLOUDINARY_API_SECRET || "";
+
 const server = http.createServer(app);
 const io = new Server(server, {
     cors: { origin: "*" }
+});
+
+// Versão mínima do app (configure MIN_APP_VERSION no Render, ex.: 1.0.3)
+const MIN_APP_VERSION = process.env.MIN_APP_VERSION || "";
+
+function versaoMenor(a, b) {
+    const x = String(a).replace(/^v/i, "").split(".").map(n => parseInt(n, 10) || 0);
+    const y = String(b).replace(/^v/i, "").split(".").map(n => parseInt(n, 10) || 0);
+    for (let i = 0; i < Math.max(x.length, y.length); i++) {
+        if ((x[i] || 0) < (y[i] || 0)) return true;
+        if ((x[i] || 0) > (y[i] || 0)) return false;
+    }
+    return false;
+}
+
+io.use((socket, next) => {
+    if (!MIN_APP_VERSION) return next();
+    const versao = String((socket.handshake.query && socket.handshake.query.appVersion) || "0.0.0");
+    if (versaoMenor(versao, MIN_APP_VERSION)) return next(new Error("UPDATE_REQUIRED"));
+    next();
 });
 
 // Salas ficam em memória (não precisam sobreviver a reinícios)
@@ -136,11 +163,11 @@ function cleanServerName(value) {
 
 async function loadMessages(channelId) {
     const result = await pool.query(
-        "SELECT id, username, content, kind, created_at FROM messages WHERE channel_id = $1 ORDER BY id DESC LIMIT 50",
+        "SELECT id, username, content, kind, attachment, created_at FROM messages WHERE channel_id = $1 ORDER BY id DESC LIMIT 50",
         [channelId]
     );
     return result.rows.reverse().map(row => ({
-        id: row.id, kind: row.kind, username: row.username, text: row.content, at: row.created_at
+        id: row.id, kind: row.kind, username: row.username, text: row.content, attachment: row.attachment || null, at: row.created_at
     }));
 }
 
@@ -259,12 +286,14 @@ async function initDb() {
     `);
 
     await pool.query("ALTER TABLE messages ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'msg'");
+    await pool.query("ALTER TABLE messages ADD COLUMN IF NOT EXISTS attachment JSONB");
     // Limpeza única: apaga os avisos antigos de "entrou/saiu do canal" que enchiam o chat.
     await pool.query("CREATE TABLE IF NOT EXISTS app_flags (key TEXT PRIMARY KEY)");
     const purge = await pool.query("INSERT INTO app_flags (key) VALUES ('purge-presence-v1') ON CONFLICT DO NOTHING RETURNING key");
     if (purge.rowCount) await pool.query("DELETE FROM messages WHERE kind IN ('join','leave')");
     await pool.query("CREATE UNIQUE INDEX IF NOT EXISTS servers_name_lower ON servers (LOWER(name))");
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar TEXT");
+    await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS disabled_at TIMESTAMPTZ");
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS licensed_at TIMESTAMPTZ");
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS license_source TEXT");
     await pool.query(`
@@ -338,7 +367,8 @@ function publicUser(row) {
         username: row.username,
         weisxId: row.weisx_id,
         recoveryEmail: row.recovery_email,
-        recoveryEmailVerified: row.recovery_email_verified
+        recoveryEmailVerified: row.recovery_email_verified,
+        createdAt: row.created_at
     };
 }
 
@@ -352,7 +382,7 @@ async function getUserByToken(token) {
     if (!token || typeof token !== "string") return null;
     const result = await pool.query(
         `SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id
-         WHERE s.token = $1 AND s.created_at > NOW() - INTERVAL '${SESSION_DAYS} days'`,
+         WHERE s.token = $1 AND u.disabled_at IS NULL AND s.created_at > NOW() - INTERVAL '${SESSION_DAYS} days'`,
         [token]
     );
     return result.rows[0] || null;
@@ -440,6 +470,9 @@ app.post("/api/auth/login", async (req, res) => {
         if (!user || !(await verifyPassword(String(password), user.password_hash))) {
             return res.status(401).json({ success: false, message: "Usuário ou senha incorretos." });
         }
+        if (user.disabled_at) {
+            return res.status(403).json({ success: false, message: "Esta conta foi desativada." });
+        }
 
         const token = crypto.randomBytes(32).toString("hex");
         await pool.query("INSERT INTO sessions (token, user_id) VALUES ($1, $2)", [token, user.id]);
@@ -525,6 +558,70 @@ app.get("/api/account/profile", async (req, res) => {
         const user = await getUserByToken(readToken(req));
         if (!user) return res.status(401).json({ success: false, message: "Sessão expirada." });
         res.json({ success: true, user: publicUser(user) });
+    } catch (error) {
+        serverError(res, error);
+    }
+});
+
+// ---------- Conta: senha, nome de usuário e desativação ----------
+app.patch("/api/account/password", async (req, res) => {
+    try {
+        const user = await getUserByToken(readToken(req));
+        if (!user) return res.status(401).json({ success: false, message: "Sessão expirada." });
+        const { currentPassword, newPassword } = req.body || {};
+        if (!currentPassword || !newPassword) {
+            return res.status(400).json({ success: false, message: "Preencha a senha atual e a nova senha." });
+        }
+        if (String(newPassword).length < 8) {
+            return res.status(400).json({ success: false, message: "A nova senha precisa ter pelo menos 8 caracteres." });
+        }
+        if (!(await verifyPassword(String(currentPassword), user.password_hash))) {
+            return res.status(401).json({ success: false, message: "A senha atual está incorreta." });
+        }
+        const hash = await hashPassword(String(newPassword));
+        await pool.query("UPDATE users SET password_hash = $1 WHERE id = $2", [hash, user.id]);
+        // Derruba as outras sessões, mantendo esta
+        await pool.query("DELETE FROM sessions WHERE user_id = $1 AND token <> $2", [user.id, readToken(req)]);
+        res.json({ success: true });
+    } catch (error) {
+        serverError(res, error);
+    }
+});
+
+app.patch("/api/account/username", async (req, res) => {
+    try {
+        const user = await getUserByToken(readToken(req));
+        if (!user) return res.status(401).json({ success: false, message: "Sessão expirada." });
+        const username = String((req.body && req.body.username) || "").trim();
+        if (!/^[A-Za-z0-9_.-]{3,24}$/.test(username)) {
+            return res.status(400).json({ success: false, message: "Use de 3 a 24 letras, números, _ ou ." });
+        }
+        const taken = await pool.query(
+            "SELECT id FROM users WHERE username_lower = $1 AND id <> $2",
+            [username.toLowerCase(), user.id]
+        );
+        if (taken.rows[0]) return res.status(409).json({ success: false, message: "Esse nome de usuário já está em uso." });
+        const updated = await pool.query(
+            "UPDATE users SET username = $1, username_lower = $2 WHERE id = $3 RETURNING *",
+            [username, username.toLowerCase(), user.id]
+        );
+        res.json({ success: true, user: publicUser(updated.rows[0]) });
+    } catch (error) {
+        serverError(res, error);
+    }
+});
+
+app.post("/api/account/deactivate", async (req, res) => {
+    try {
+        const user = await getUserByToken(readToken(req));
+        if (!user) return res.status(401).json({ success: false, message: "Sessão expirada." });
+        const password = String((req.body && req.body.password) || "");
+        if (!password || !(await verifyPassword(password, user.password_hash))) {
+            return res.status(401).json({ success: false, message: "Senha incorreta." });
+        }
+        await pool.query("UPDATE users SET disabled_at = NOW() WHERE id = $1", [user.id]);
+        await pool.query("DELETE FROM sessions WHERE user_id = $1", [user.id]);
+        res.json({ success: true });
     } catch (error) {
         serverError(res, error);
     }
@@ -1261,20 +1358,46 @@ io.on("connection", socket => {
         }
     });
 
+    socket.on("chat-delete", async data => {
+        try {
+            if (!socket.data.user || !data) return;
+            const messageId = Number(data.messageId);
+            if (!Number.isFinite(messageId)) return;
+            const found = await pool.query(
+                `SELECT m.id, m.channel_id, m.user_id, c.server_id
+                 FROM messages m JOIN channels c ON c.id = m.channel_id WHERE m.id = $1`,
+                [messageId]
+            );
+            const row = found.rows[0];
+            if (!row) return;
+            const isAuthor = !!row.user_id && row.user_id === socket.data.user.id;
+            const isManager = await requireManager(socket, row.server_id);
+            if (!isAuthor && !isManager) {
+                socket.emit("server-error", { where: "chat-delete", message: "Você não pode apagar esta mensagem." });
+                return;
+            }
+            await pool.query("DELETE FROM messages WHERE id = $1", [messageId]);
+            io.to("ch:" + row.channel_id).emit("chat-deleted", { channelId: row.channel_id, messageId });
+        } catch (error) {
+            console.error("Erro ao apagar mensagem:", error);
+        }
+    });
+
     socket.on("chat-send", async data => {
         try {
             const room = currentRoomCode ? rooms.get(currentRoomCode) : null;
             if (!room || !room.channelId || !socket.data.user) return;
             const text = String((data && data.text) || "").trim().slice(0, 500);
-            if (!text) return;
+            const attachment = sanitizeAttachment(data && data.attachment);
+            if (!text && !attachment) return;
 
             const now = Date.now();
             if (now - (socket.data.lastChat || 0) < 300) return;
             socket.data.lastChat = now;
 
             const saved = await pool.query(
-                "INSERT INTO messages (channel_id, user_id, username, content) VALUES ($1, $2, $3, $4) RETURNING id, created_at",
-                [room.channelId, socket.data.user.id, socket.data.user.username, text]
+                "INSERT INTO messages (channel_id, user_id, username, content, attachment) VALUES ($1, $2, $3, $4, $5) RETURNING id, created_at",
+                [room.channelId, socket.data.user.id, socket.data.user.username, text, attachment ? JSON.stringify(attachment) : null]
             );
             await pruneMessages(room.channelId);
             io.to(currentRoomCode).emit("chat-message", {
@@ -1283,6 +1406,7 @@ io.on("connection", socket => {
                 id: saved.rows[0].id,
                 username: socket.data.user.username,
                 text,
+                attachment,
                 at: saved.rows[0].created_at
             });
         } catch (error) {
@@ -1797,6 +1921,62 @@ function updateRoomState(roomCode) {
     io.to(roomCode).emit("room-state", { participants: participantsList });
     if (room.channelId) broadcastServer(room.serverId);
 }
+
+// Só aceita anexos que vieram do nosso Cloudinary
+function sanitizeAttachment(att) {
+    if (!att || typeof att !== "object") return null;
+    const type = att.type === "image" || att.type === "video" ? att.type : null;
+    const url = String(att.url || "");
+    const prefixo = "https://res.cloudinary.com/" + CLOUD_NAME + "/";
+    if (!type || !CLOUD_NAME || !url.startsWith(prefixo)) return null;
+    return { type, url, name: String(att.name || "").slice(0, 120) };
+}
+
+// Envio de foto/vídeo: o app manda o arquivo cru com o token no cabeçalho Authorization
+app.post("/api/chat-upload", express.raw({ type: () => true, limit: "26mb" }), async (req, res) => {
+    try {
+        if (!CLOUD_NAME || !CLOUD_KEY || !CLOUD_SECRET) {
+            return res.status(503).json({ error: "Armazenamento de arquivos não configurado no servidor." });
+        }
+        const token = String(req.get("Authorization") || "").replace(/^Bearer\s+/i, "");
+        const user = await getUserByToken(token).catch(() => null);
+        if (!user || !isLicensed(user)) return res.status(401).json({ error: "Faça login para enviar arquivos." });
+
+        const type = String(req.get("Content-Type") || "").split(";")[0].trim().toLowerCase();
+        const isImage = /^image\/(png|jpe?g|gif|webp)$/.test(type);
+        const isVideo = /^video\/(mp4|webm)$/.test(type);
+        if (!isImage && !isVideo) return res.status(415).json({ error: "Formato não aceito. Use PNG, JPG, GIF, WEBP, MP4 ou WEBM." });
+
+        const size = Buffer.isBuffer(req.body) ? req.body.length : 0;
+        if (!size) return res.status(400).json({ error: "Arquivo vazio." });
+        if (isImage && size > CHAT_MAX_IMAGE) return res.status(413).json({ error: "A imagem passou de 10 MB." });
+        if (isVideo && size > CHAT_MAX_VIDEO) return res.status(413).json({ error: "O vídeo passou de 25 MB." });
+
+        const timestamp = Math.floor(Date.now() / 1000);
+        const folder = "weisx-chat";
+        const signature = crypto.createHash("sha1")
+            .update("folder=" + folder + "&timestamp=" + timestamp + CLOUD_SECRET)
+            .digest("hex");
+
+        const form = new FormData();
+        form.append("file", new Blob([req.body], { type }), "upload");
+        form.append("api_key", CLOUD_KEY);
+        form.append("timestamp", String(timestamp));
+        form.append("folder", folder);
+        form.append("signature", signature);
+
+        const up = await fetch("https://api.cloudinary.com/v1_1/" + CLOUD_NAME + "/auto/upload", { method: "POST", body: form });
+        const data = await up.json().catch(() => ({}));
+        if (!up.ok || !data.secure_url) {
+            console.error("Cloudinary recusou o arquivo:", data);
+            return res.status(502).json({ error: "Falha ao salvar o arquivo." });
+        }
+        res.json({ url: data.secure_url, type: isImage ? "image" : "video" });
+    } catch (error) {
+        console.error("Erro no upload do chat:", error);
+        res.status(500).json({ error: "Erro interno ao enviar o arquivo." });
+    }
+});
 
 const PORT = process.env.PORT || 3000;
 initDb()
